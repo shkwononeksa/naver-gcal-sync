@@ -96,4 +96,4 @@ jobs:
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow enable "naver2gcal-sync" --repo "${{ github.repository }}" || true
+        run: gh workflow enable sync.yml --repo "${{ github.repository }}" || true
