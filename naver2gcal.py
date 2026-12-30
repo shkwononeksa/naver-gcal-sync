@@ -27,6 +27,7 @@ import logging.handlers
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
@@ -48,6 +49,10 @@ log = logging.getLogger(APP)
 
 
 # ─────────────────────────────── 설정 ───────────────────────────────
+
+RETRY_WAITS = (10, 30)  # 일시 오류 재시도 간격(초)
+FETCH_BATCH = 50         # 한 번에 본문을 받는 일정 수
+
 
 @dataclass
 class MirrorCfg:
@@ -184,7 +189,7 @@ def naver_principal(cfg: Config):
             continue
         tried.append(url)
         try:
-            client = caldav.DAVClient(url=url, username=cfg.naver_username, password=pw)
+            client = caldav.DAVClient(url=url, username=cfg.naver_username, password=pw, timeout=60)
             principal = client.principal()
             log.debug("CalDAV principal: %s", principal.url)
             return client, principal
@@ -209,7 +214,7 @@ def naver_principal(cfg: Config):
     if last_err is not None and ("Authoriz" in type(last_err).__name__ or "401" in str(last_err)):
         hint = ("\n  → 인증 실패(401). 네이버 2단계 인증을 켜고 '애플리케이션 비밀번호'를 새로 만들어 "
                 "set-password 로 다시 저장하세요. (일반 로그인 비밀번호는 거부될 수 있음)")
-    raise SystemExit(f"네이버 CalDAV 연결 실패: {last_err!r}{hint}")
+    raise SystemExit(f"네이버 CalDAV 연결 실패: {last_err!r}{hint}") from last_err
 
 
 def cal_display_name(cal) -> str:
@@ -247,21 +252,82 @@ def _object_data(obj) -> str | None:
     return data if isinstance(data, str) else data.decode("utf-8", "replace")
 
 
-def fetch_naver_raw(cal, start: dt.datetime, end: dt.datetime, mode: str) -> list[str]:
-    """CalDAV 리소스(한 UID = 마스터 + 예외 회차)를 원본 iCalendar 문자열로 가져온다."""
-    objs = None
-    if mode == "range":
+class FetchIncomplete(RuntimeError):
+    """네이버 응답에서 일부 일정이 빠졌다. 그대로 진행하면 구글 사본이 잘못 지워지므로 중단한다."""
+
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status
+
+
+def _error_kind(e: BaseException) -> str:
+    """공개 로그에 남겨도 되는 오류 종류(클래스 이름과 HTTP 상태만, 내용은 제외)."""
+    if isinstance(e, SystemExit) and e.__cause__ is not None:
+        e = e.__cause__
+    status = getattr(e, "status", None) if isinstance(e, FetchIncomplete) else _http_status(e)
+    return type(e).__name__ + (f"/{status}" if status else "")
+
+
+def _is_auth_error(e: BaseException) -> bool:
+    return "Authoriz" in type(e).__name__ or "인증 실패(401)" in str(e)
+
+
+def with_retry(fn, what: str, waits: tuple = RETRY_WAITS):
+    """일시 오류면 잠시 쉬었다가 다시 시도한다. 비밀번호 오류(401)는 바로 중단한다."""
+    for attempt in range(len(waits) + 1):
         try:
-            objs = cal.search(start=start, end=end, event=True, expand=False)
-        except Exception as e:
-            log.warning("기간 검색(REPORT time-range) 실패 → 전체 조회로 전환: %r", e)
-    if objs is None:
-        objs = cal.events()
+            return fn()
+        except (Exception, SystemExit) as e:
+            if attempt == len(waits) or _is_auth_error(e):
+                raise
+            log.warning("재시도 %d/%d (%s) 오류유형=%s", attempt + 1, len(waits), what, _error_kind(e))
+            time.sleep(waits[attempt])
+
+
+def _report(cal, body: str, depth: int) -> list[tuple[str, str | None, bool]]:
+    """REPORT 요청 → [(href, calendar-data 또는 None, 404 여부)]"""
+    xml = ('<?xml version="1.0" encoding="utf-8"?>'
+           + body.replace(">", ' xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">', 1))
+    resp = cal.client.report(str(cal.url), xml, depth)
+    if resp.status != 207 or resp.tree is None:
+        raise FetchIncomplete(f"네이버 REPORT 응답 이상: HTTP {resp.status}", resp.status)
     out = []
-    for o in objs:
-        d = _object_data(o)
-        if d:
-            out.append(d)
+    for r in resp.tree.iter("{DAV:}response"):
+        data = r.findtext(".//{urn:ietf:params:xml:ns:caldav}calendar-data")
+        gone = any(" 404" in (st.text or "") for st in r.findall("{DAV:}status"))
+        out.append((r.findtext("{DAV:}href") or "", data, gone))
+    return out
+
+
+def fetch_naver_raw(cal, start: dt.datetime, end: dt.datetime, mode: str) -> list[str]:
+    """CalDAV 리소스(한 UID = 마스터 + 예외 회차)를 원본 iCalendar 문자열로 가져온다.
+
+    목록을 먼저 받고 본문은 묶어서 받는다. 하나라도 빠지면 FetchIncomplete 를 낸다.
+    (caldav 의 search() 는 일정마다 따로 요청하고, 실패한 일정을 조용히 버린다)
+    """
+    from xml.sax.saxutils import escape
+
+    from caldav.lib import vcal
+
+    def utc(d: dt.datetime) -> str:
+        return d.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+    span = f'<C:time-range start="{utc(start)}" end="{utc(end)}"/>' if mode == "range" else ""
+    listed = _report(cal, "<C:calendar-query><D:prop><D:getetag/></D:prop><C:filter>"
+                          '<C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT">'
+                          f"{span}</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>", 1)
+    hrefs = list(dict.fromkeys(h for h, _, _ in listed if h))
+    out: list[str] = []
+    for i in range(0, len(hrefs), FETCH_BATCH):
+        batch = hrefs[i:i + FETCH_BATCH]
+        body = "".join(f"<D:href>{escape(h)}</D:href>" for h in batch)
+        got = _report(cal, "<C:calendar-multiget><D:prop><D:getetag/><C:calendar-data/></D:prop>"
+                           f"{body}</C:calendar-multiget>", 1)
+        texts = [d for _, d, _ in got if d]
+        gone = sum(1 for _, d, g in got if g and not d)  # 목록을 받은 직후 네이버에서 지워진 일정
+        if len(texts) + gone < len(batch):
+            raise FetchIncomplete(f"일정 {len(batch)}건 중 {len(texts)}건만 받음")
+        out.extend(vcal.fix(t) for t in texts)
     return out
 
 
@@ -615,7 +681,7 @@ def apply_plan(gops, cal_id: str, plan: Plan) -> int:
             except Exception as e:
                 errors += 1
                 title = body.get("summary") if body else gid
-                log.error("%s 실패 [%s]: %r", label, title, e)
+                log.error("%s 실패 오류유형=%s [%s]: %r", label, _error_kind(e), title, e)
     return errors
 
 
@@ -1007,23 +1073,29 @@ def cmd_export(cfg: Config, args) -> int:
 def cmd_sync(cfg: Config, args) -> int:
     if not cfg.mirrors:
         raise SystemExit("config.toml 에 [[mirror]] 항목이 없습니다.")
-    _, principal = naver_principal(cfg)
-    cals = principal.calendars()
+    cals = with_retry(lambda: naver_principal(cfg)[1].calendars(), "네이버 접속")
     names: dict = {}
-    gops = GoogleOps(google_service(cfg))
+    gops = GoogleOps(with_retry(lambda: google_service(cfg), "구글 접속"))
     now = now_in(cfg.timezone)
     rc = 0
     for m in cfg.mirrors:
         if args.only and m.naver not in args.only and m.google not in args.only and m.id not in args.only:
             continue
-        try:
+        def run_once(m=m):
             ncal = find_naver_calendar(cals, m.naver, names)
             allow_create = cfg.google_auth == "oauth" and not args.dry_run
             cal_id = gops.resolve_calendar(m.google, cfg.timezone, allow_create)
             if cal_id is None and not args.dry_run:
                 raise LookupError(f"Google 캘린더 '{m.google}' 없음 (서비스 계정은 캘린더 ID를 지정하세요)")
             raw = fetch_naver_raw(ncal, *mirror_window(cfg, m, now), cfg.fetch_mode)
-            plan, errors = sync_mirror(cfg, m, raw, gops, cal_id, now, args.dry_run, args.force)
+            return sync_mirror(cfg, m, raw, gops, cal_id, now, args.dry_run, args.force)
+
+        try:
+            plan, errors = with_retry(run_once, "미러")
+            if errors or plan.guard_msg:  # 일부 쓰기 실패·삭제 보류: 반영된 것은 '동일'로 넘어가 다시 돌려도 안전하다
+                log.warning("재시도 1/1 (미러) 오류유형=%s", "WriteError" if errors else "DeleteGuard")
+                time.sleep(RETRY_WAITS[0])
+                plan, errors = with_retry(run_once, "미러")
             tag = "[DRY-RUN] " if args.dry_run else ""
             log.info("%s%s → %s : %s%s", tag, m.naver, m.google, plan.summary(),
                      f" · 오류 {errors}" if errors else "")
@@ -1034,7 +1106,8 @@ def cmd_sync(cfg: Config, args) -> int:
                 rc = 1
         except Exception as e:
             rc = 1
-            log.error("미러 실패 [%s → %s]: %s", m.naver, m.google, e, exc_info=args.verbose)
+            log.error("미러 실패 [%s → %s] 오류유형=%s: %s", m.naver, m.google, _error_kind(e), e,
+                      exc_info=args.verbose)
     return rc
 
 
@@ -1115,7 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
     except (SystemExit, KeyboardInterrupt):
         raise
     except Exception as e:
-        log.error("실패: %r", e, exc_info=True)
+        log.error("실패 오류유형=%s: %r", _error_kind(e), e, exc_info=True)
         return 1
 
 
